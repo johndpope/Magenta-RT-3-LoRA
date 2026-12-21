@@ -59,6 +59,8 @@ python mrt_lora.py prep /path/to/songs data/mine --stem '*_no_drum_*=other' --st
 
 ## 2. Train
 
+![How training works: stems become tokens once; each step builds crops where frame t sees the input only up to frame t − 8; the frozen mrt3_base predicts frame t, and only the LoRA adapters receive gradients](docs/training.svg)
+
 ```sh
 python mrt_lora.py train data/mine runs/mine
 ```
