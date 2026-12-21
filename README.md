@@ -1,3 +1,5 @@
+![Magenta RT 3 LoRA by Moisés Horta Valenzuela: prep stems into tokens, train LoRA adapters on a frozen mrt3_base, export an 8-bit realtime model, play it live with a LoRA strength from 0 to 2](docs/banner.svg)
+
 # Magenta RT 3 LoRA
 
 Fine-tune the audio-to-audio model of [Magenta RealTime 3](https://github.com/magenta/magenta-realtime)
@@ -135,3 +137,7 @@ Step time in a C++ host built on MLX, on the same machine (budget: 40 ms per fra
   decoder adapters.
 - Without a style prompt, the model sometimes waits silently at the start. Give it a text or audio prompt.
 - Apple Silicon only (MLX), and tied to magenta-rt 3.0.0 internals.
+
+## Credits
+
+Moisés Horta Valenzuela
