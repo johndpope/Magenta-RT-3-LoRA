@@ -1,4 +1,4 @@
-![Magenta RT 3 LoRA: prep stems into tokens, train LoRA adapters on a frozen mrt3_base, export an 8-bit realtime model, play it live with a LoRA strength from 0 to 2](docs/banner.svg)
+![Magenta RT 3 LoRA: prep stems into tokens, train LoRA adapters on a frozen mrt3_base, export an 8-bit realtime model, play it live with a LoRA strength from 0 to 2](docs/banner.png)
 
 # Magenta RT 3 LoRA
 
