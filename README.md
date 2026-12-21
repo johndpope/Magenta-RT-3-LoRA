@@ -1,4 +1,4 @@
-![Magenta RT 3 LoRA by Moisés Horta Valenzuela: prep stems into tokens, train LoRA adapters on a frozen mrt3_base, export an 8-bit realtime model, play it live with a LoRA strength from 0 to 2](docs/banner.svg)
+![Magenta RT 3 LoRA: prep stems into tokens, train LoRA adapters on a frozen mrt3_base, export an 8-bit realtime model, play it live with a LoRA strength from 0 to 2](docs/banner.svg)
 
 # Magenta RT 3 LoRA
 
@@ -140,4 +140,8 @@ Step time in a C++ host built on MLX, on the same machine (budget: 40 ms per fra
 
 ## Credits
 
-Moisés Horta Valenzuela
+- Magenta RT 3 LoRA: Moisés Horta Valenzuela, author.
+- [Magenta RealTime 3](https://github.com/magenta/magenta-realtime): Google DeepMind. This repo builds on its
+  `mrt3_base` model, SpectroStream codec, MusicCoCa and MLX export. Magenta RealTime's code is licensed under
+  Apache 2.0 and its model weights under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). To cite it,
+  use the technical report [Live Music Models](https://arxiv.org/abs/2508.04651) (NeurIPS Creative AI, 2025).
