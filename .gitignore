@@ -1,0 +1,5 @@
+# tokens, adapters, logs and renders: derived from your own audio
+data/
+runs/
+__pycache__/
+.DS_Store
