@@ -2,62 +2,112 @@
 
 # Magenta RT 3 LoRA
 
-Fine-tune the audio-to-audio model of [Magenta RealTime 3](https://github.com/magenta/magenta-realtime)
-(`mrt3_base`) on your own stems with LoRA, on an Apple Silicon Mac, and play the result in realtime.
-The export keeps `mrt3_base`'s inputs and outputs and adds one live control, the LoRA strength:
-at 0 it renders byte-identical to `mrt3_base`, at 1 it plays as trained. The LoRA adds about 1 ms per step.
-Exports load like `mrt3_base`, in Magenta RT's Python API or in a C++ host built on MLX.
+[Magenta RealTime 3](https://github.com/magenta/magenta-realtime) is an open music model from Google
+DeepMind that plays along with music as it happens. Feed it a band without drums and it plays drums
+that follow the band, 40 milliseconds at a time.
 
-The code is one script, `mrt_lora.py`:
+This repo trains that model on your own recordings so it plays more like them. You give it songs
+split into separate parts, it trains a small add-on called a LoRA, and you get a new version of the
+model that still runs in real time. The new version has one extra control, the LoRA strength, which
+you can change while it plays:
 
-| Command | What it does |
+| Strength | What you hear |
 |---|---|
-| `prep` | Encodes folders of stems into SpectroStream and MusicCoCa tokens. |
-| `train` | Trains LoRA adapters on every attention and feed-forward projection. |
-| `export` | Runs the official `mrt mlx export` with `mrt3_base`'s flags, keeping the LoRA as a live side branch. |
-| `demo` | Renders `mrt3_base` and your export over the same input, for A/B listening. |
-| `check` | Self-test on a tiny random model, a few seconds. |
+| 0 | the original model, exactly |
+| between 0 and 1 | a blend of the original and the learned style |
+| 1 | the learned style |
+| above 1 | the learned style, exaggerated |
 
-[docs/how-it-works.md](docs/how-it-works.md) describes the model, what training keeps from MRT3,
-the export, and what a realtime host has to do.
+Everything runs on an Apple Silicon Mac. On an M4 Max, training on 19 songs took 37 minutes.
 
-## Requirements
+## What is a LoRA?
 
-- An Apple Silicon Mac. Tested on an M4 Max with 36 GB of memory; training peaks at 14.8 GB.
-- Python 3.12 and `magenta-rt` 3.0.0 with the `mlx` extra (MLX 0.32.1, sequence-layers 0.3).
-  The script patches a few internals of both, so other versions may need changes
-  ([list](docs/how-it-works.md#versions)).
-- Disk: 9.5 GB for the fp32 checkpoint, and about 2.7 GB per export.
+The model is made of 2.4 billion numbers, its weights. Training all of them takes a lot of memory
+and data. A LoRA (low-rank adaptation) keeps the original weights frozen and adds small extra
+matrices next to them: 19 million numbers here, under 1% of the model. Only these are trained.
+Since the original weights never change, turning the strength down to 0 gives back the original model.
 
-## Setup
+## How it works
+
+Training needs songs split into stems: separate audio files for the drums, the bass, the rest of the
+band, and so on. For each part you pick, the model hears the other stems and learns to play that
+part. `mrt_lora.py` does this in four steps:
+
+1. `prep` converts the stems into tokens, the compressed code the model reads and writes.
+2. `train` shows the model 16-second excerpts of your songs, with the other stems as input and the
+   real part as the answer, and adjusts the LoRA so the real part becomes more likely.
+3. `export` builds a realtime model with the LoRA and the strength control.
+4. `demo` has the original model and yours play over the same input, so you can compare them.
+
+## What you need
+
+- A Mac with Apple Silicon (M1 or newer). Training uses about 15 GB of memory, so 32 GB or more is
+  recommended. Tested on an M4 Max with 36 GB.
+- About 15 GB of free disk space, plus 2.8 GB for each model you export.
+- [uv](https://docs.astral.sh/uv/getting-started/installation/), a Python installer
+  (`brew install uv` if you use Homebrew). It installs Python 3.12 for you if needed.
+- Songs split into stems, as WAV files. If you only have full mixes, a stem separator such as
+  [Demucs](https://github.com/facebookresearch/demucs) or lalal.ai can split them. You need at least
+  3 songs, because 2 are held out to measure progress. The test run used 21.
+
+## Install
+
+In Terminal:
 
 ```sh
-uv venv --python 3.12 && source .venv/bin/activate
-uv pip install "magenta-rt[mlx]==3.0.0"
-mrt models init --a2a                      # MusicCoCa and SpectroStream
-mrt models download mrt3_base --a2a        # the shipped realtime model; demo compares against it
-mrt checkpoints download mrt3_base --a2a   # 9.5 GB fp32 weights to train on
-python mrt_lora.py check
+git clone https://github.com/moiseshorta/Magenta-RT-3-LoRA.git
+cd Magenta-RT-3-LoRA
+uv venv --python 3.12                     # a Python environment inside this folder
+source .venv/bin/activate                 # use it (again in every new Terminal window)
+uv pip install "magenta-rt[mlx]==3.0.0" "sequence-layers==0.3"
+mrt models init --a2a                     # style and audio codecs (MusicCoCa, SpectroStream)
+mrt models download mrt3_base --a2a       # the original realtime model, for comparison
+mrt checkpoints download mrt3_base --a2a  # the full-precision weights training starts from (9.5 GB)
+python mrt_lora.py check                  # self-test, a few seconds
 ```
 
-Downloads and exports go to `~/Documents/Magenta/magenta-rt-v3/` (set `MAGENTA_HOME` to replace
-`~/Documents/Magenta`).
+The self-test ends with `check OK`. Lines starting with `WARNING:root:` about dtypes come from
+Magenta RT itself and are harmless.
 
-## 1. Prepare stems
+Models are stored in `~/Documents/Magenta/magenta-rt-v3/`. To use another folder, set
+`MAGENTA_HOME` to replace `~/Documents/Magenta`.
 
-Put each song in its own folder, with its stems as WAV files. Any sample rate works; stems are
-resampled to 48 kHz stereo.
+Keep these exact versions. The script depends on internal parts of magenta-rt 3.0.0, MLX 0.32.1 and
+sequence-layers 0.3 that may change in later releases.
+
+## 1. Prepare your stems
+
+Put each song in its own folder:
+
+```
+songs/
+  first_song/
+    first_song_drums.wav
+    first_song_band.wav
+  second_song/
+    second_song_drums.wav
+    second_song_band.wav
+```
+
+Then say which file is which part:
 
 ```sh
-python mrt_lora.py prep /path/to/songs data/mine --stem '*_no_drum_*=other' --stem '*_drum_*=drums'
+python mrt_lora.py prep songs data/mine --stem '*_drums.wav=drums' --stem '*_band.wav=other'
 ```
 
-- `--stem 'GLOB=ROLE'` marks a target the model learns to play. Its input is the sum of the song's other stems.
-- `--stem 'GLOB'` without a role is an input only.
-- A file goes to the first pattern it matches, so put the more specific pattern first. Here `*_drum_*`
-  would also match `*_no_drum_*`.
-- Roles: `bass`, `drums`, `other`, `bass+drums`, `bass+other`, `drums+other`, `bass+drums+other`.
-- Songs missing a stem are skipped. Running `prep` again only encodes the songs not done yet.
+Each `--stem` is a file name pattern, where `*` matches anything, followed by `=` and a role.
+
+- A stem with a role is a part the model learns to play. Its input is the sum of the song's other
+  stems. The example trains two directions: drums over the band, and the band over the drums.
+- A stem without a role, such as `--stem '*_vocals.wav'`, is only used as input.
+- Roles: `drums`, `bass`, `other` (everything else), or a combination: `bass+drums`, `bass+other`,
+  `drums+other`, `bass+drums+other`.
+- A file goes to the first pattern it matches, so put more specific patterns first.
+- Songs missing a stem are skipped.
+- File names must end in `.wav` in lowercase. Any sample rate works.
+- Running `prep` again only processes new songs, so you can add songs later.
+
+The result goes to `data/mine`.
 
 ## 2. Train
 
@@ -65,14 +115,19 @@ python mrt_lora.py prep /path/to/songs data/mine --stem '*_no_drum_*=other' --st
 python mrt_lora.py train data/mine runs/mine
 ```
 
-Defaults: rank 16, alpha 32, 1000 steps of two 16-second crops, learning rate 1e-4 with warmup and
-cosine decay. The alphabetically last two songs are held out (`--val-songs`). Every 100 steps the
-script prints the held-out NLL (nats per token, per role and for RVQ level 0 alone) and saves
-`runs/mine/adapters.safetensors`. With `--sweep` it trains nothing and instead measures which
-input-to-target offset the base model expects.
+This runs 1000 training steps, about 40 minutes on an M4 Max, and saves the LoRA to
+`runs/mine/adapters.safetensors`. The two songs that come last in alphabetical order are kept out of
+training and used to measure progress.
 
-A lower NLL does not guarantee that the model plays. Listen with `demo` too (see
-[data rules](docs/how-it-works.md#data-rules)).
+Every 100 steps the script prints `val NLL`, the loss on those held-out songs. It measures how
+surprised the model is by the real parts, so lower is better. A lower loss does not guarantee that
+the model plays well, so listen to the result too (step 4).
+
+| Option | Default | What it does |
+|---|---|---|
+| `--steps` | 1000 | Number of training steps. In the test run, 300 steps gave most of the improvement. |
+| `--rank` | 16 | Size of the LoRA. A bigger one can learn more but needs more data. |
+| `--val-songs` | 2 | Number of songs held out to measure progress. |
 
 ## 3. Export
 
@@ -80,61 +135,79 @@ A lower NLL does not guarantee that the model plays. Listen with `demo` too (see
 python mrt_lora.py export runs/mine mine
 ```
 
-This writes `~/Documents/Magenta/magenta-rt-v3/models/mine/`: `mine.mlxfn`, `mine_state.safetensors`
-and `lora.json` (training config and final NLL). To set the strength from a host, see
-[realtime hosts](docs/how-it-works.md#realtime-hosts). A host that doesn't know about the strength,
-but feeds each step's state back as usual, plays the LoRA at strength 1.
+This writes the realtime model `mine` to `~/Documents/Magenta/magenta-rt-v3/models/mine/`. It loads
+anywhere `mrt3_base` loads: Magenta RT's Python API, or a C++ program built on MLX. To change the
+strength from your own code, see [realtime hosts](docs/how-it-works.md#realtime-hosts).
 
 ## 4. Listen
 
 ```sh
-python mrt_lora.py demo mine song/no_drums.wav renders --role drums \
-  --prompt "kashmiri folk drums" --reference song/drums.wav --strength 0.5
+python mrt_lora.py demo mine songs/second_song/second_song_band.wav renders --role drums --prompt "folk drums"
 ```
 
-This renders 30 seconds (`--seconds`) from 60 s in (`--start`), once with `mrt3_base` and once with `mine`.
-Each render is saved alone and mixed with the input. `--prompt` is a text style prompt; without one,
-the style is masked. The script prints how much of the time each render plays. With `--reference`
-(the real part over that input) it also prints the MusicCoCa cosine between each render and the
-reference.
+This takes 30 seconds of the input, starting 60 seconds in, and has both models play drums over it.
+`renders/` gets each result alone (`mrt3_base.wav`, `mine.wav`) and mixed with the input
+(`mrt3_base_mix.wav`, `mine_mix.wav`). The script also prints how much of the time each one played.
+Use a held-out song to hear how the model handles music it did not train on.
+
+| Option | What it does |
+|---|---|
+| `--role` | The part to play. Default `drums`. |
+| `--prompt` | A text description of the style. Without one, the model sometimes stays silent at first. |
+| `--strength` | LoRA strength. Default 1. |
+| `--reference` | The real part over the same input. Prints a style similarity score (MusicCoCa, higher is closer). |
+| `--start`, `--seconds` | Which stretch of the input to use. Default: 30 seconds from 60 s in. |
 
 ## Test run
 
-The test data was 21 Kashmiri songs, split by lalal.ai into drum and no-drum stems. Both directions
-were trained: drums over the band, and the band over the drums. That gave 9.4 hours of targets,
-with 19 songs for training and 2 held out. 1000 steps at rank 16 took 37 minutes on an M4 Max.
+The test data was 21 Kashmiri songs, each split by lalal.ai into two stems: the drums, and the rest
+of the band. The LoRA learned both directions. 19 songs were used for training and 2 were held out.
+1000 steps took 37 minutes on an M4 Max.
 
-Held-out NLL fell from 4.27 to 3.70 nats per token (drums 3.95 → 3.36, band 4.60 → 4.05). These
-numbers include the depth decoder's adapters, which the export leaves out (see [limits](#limits)).
+Loss on the held-out songs for the exported model at each strength (lower is better):
 
-Drums over a held-out song, 30 s from 400 s in, with the prompt "kashmiri folk drums", at four strengths:
+| Strength | 0 (original) | 0.25 | 0.5 | 0.75 | 1 | 1.5 | 2 |
+|---|---|---|---|---|---|---|---|
+| Loss | 4.27 | 3.97 | 3.91 | 3.89 | 3.90 | 3.96 | 4.08 |
 
-| Strength | Plays | Cosine to the real drums |
+The loss is lowest between 0.5 and 1. During training it reached 3.70, but the export leaves out
+part of the LoRA (see [limits](#limits)).
+
+Drums played over one held-out song, 30 seconds from 400 s in, with the prompt "kashmiri folk drums":
+
+| Strength | Plays | Similarity to the real drums |
 |---|---|---|
-| 0 (= `mrt3_base`) | 100% | 0.23 |
+| 0 (original) | 100% | 0.23 |
 | 0.5 | 97% | 0.69 |
 | 1 | 70% | 0.53 |
 | 1.5 | 33% | 0.41 |
 
-"Plays" is the share of seconds above -40 dBFS. The cosine is the MusicCoCa similarity to what the
-real drummer played. Each row is one render, so read the table as a rough guide. Strengths from 0.5
-to 1 sounded closest to the real players. Above 1 the style is exaggerated and the model rests more.
+"Plays" is the share of seconds in which the drums are audible (above -40 dBFS). "Similarity" is the
+MusicCoCa style similarity between the generated drums and what the real drummer played. Each row is
+a single render, so treat the table as a rough guide. Strengths from 0.5 to 1 sounded closest to the
+real players. Above 1 the style is exaggerated and the model plays less.
 
-Step time in a C++ host built on MLX, on the same machine (budget: 40 ms per frame):
+To play in real time, the model has to compute each 40 ms slice of audio in under 40 ms. Time per
+slice in a C++ program built on MLX, on the same Mac:
 
-| Models running at once | `mrt3_base` | With the LoRA |
+| Models playing at once | Original | With the LoRA |
 |---|---|---|
 | 1 | 24.5 ms | 25 ms |
 | 2 | 32 ms | 33–34 ms |
 
 ## Limits
 
-- The depth decoder keeps base weights in the export. It picks each frame's 12 RVQ codes one level
-  at a time. Its adapters are trained but dropped: live, they added 5 ms per step, and two models
-  running at once no longer fit a 40 ms frame. The strength control scales the encoder and temporal
-  decoder adapters.
-- Without a style prompt, the model sometimes waits silently at the start. Give it a text or audio prompt.
-- Apple Silicon only (MLX), and tied to magenta-rt 3.0.0 internals.
+- The export leaves out part of the LoRA: the adapters on the depth decoder, the part of the model
+  that fills in the fine detail of each slice. They made each slice 5 ms slower, too slow for two
+  models at once. Without them, the test run's held-out loss is 3.90 instead of 3.70.
+- Without a style prompt, the model sometimes stays silent at the start. Give it a text or audio prompt.
+- Apple Silicon Macs only, and tied to magenta-rt 3.0.0.
+- Tested on one collection of 21 songs.
+
+## More detail
+
+[docs/how-it-works.md](docs/how-it-works.md) explains the model, what training keeps from Magenta
+RT's own training, the export, and what a realtime host has to do.
 
 ## Credits
 

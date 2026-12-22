@@ -161,7 +161,11 @@ Each branch sits on the step's critical path at batch 1. Three changes bring its
   Zero-padded up-projections keep q, k and v contiguous.
 - The depth decoder has no branches. It runs 12 times per frame, so its adapters would add 360 small
   branches per frame (6 layers × 5 projections × 12). Live, that cost 5 ms per step, and two models
-  running at once took 40.7 ms, over the 40 ms frame.
+  running at once took 40.7 ms, over the 40 ms frame. Leaving them out costs part of the gain: on the
+  test run's held-out songs, NLL is 3.70 with the depth adapters and 3.90 without (base 4.27), and
+  the lowest NLL without them is at strength 0.75. Coarse RVQ levels keep most of their gain (level 0:
+  4.00 to 2.64, 2.42 as trained) and fine levels lose most of theirs (level 10: 4.97 to 4.81, 4.47 as
+  trained).
 
 ## Realtime hosts
 
