@@ -333,13 +333,26 @@ def _melody_events(ast_dm: Any, bars: int, *, low: int, high: int, max_notes: in
 
   events: list[dict] = [B.ev_cc(0.0, 14, cc14)]
   if add_expr:
-    events.extend([B.ev_cc(0.0, 11, 96), B.ev_cc(0.0, 1, 64), B.ev_cc(0.0, 2, 58)])
     steps = max(8, bars * 4)
-    for i in range(steps):
-      bt = i * (total_beats / steps)
-      arch = float(np.sin(np.pi * bt / total_beats))
-      events.append(B.ev_cc(bt, 11, int(74 + 34 * arch)))
-      events.append(B.ev_cc(bt, 2, int(46 + 32 * arch)))
+    used_learned = False
+    try:
+      _ensure_song_harness()
+      from song_harness import expression_model as EM  # noqa: E402
+
+      if EM.load_expression_model() is not None:
+        cc_evs = EM.predict_vsl_expression_cc(total_beats, family="winds" if high >= 68 else "strings", bpm=float(B.BPM), steps=steps)
+        for ev in cc_evs:
+          events.append(B.ev_cc(float(ev["beat"]), int(ev["cc"]), int(ev["value"])))
+        used_learned = True
+    except Exception:
+      pass
+    if not used_learned:
+      events.extend([B.ev_cc(0.0, 11, 96), B.ev_cc(0.0, 1, 64), B.ev_cc(0.0, 2, 58)])
+      for i in range(steps):
+        bt = i * (total_beats / steps)
+        arch = float(np.sin(np.pi * bt / total_beats))
+        events.append(B.ev_cc(bt, 11, int(74 + 34 * arch)))
+        events.append(B.ev_cc(bt, 2, int(46 + 32 * arch)))
 
   kept = []
   last_end = -1.0
@@ -829,6 +842,19 @@ class MintHandler(BaseHTTPRequestHandler):
             albums_seen.append(alb.name)
       self._json(200, {"ok": True, "albums": albums_seen, "count": len(tracks), "tracks": tracks})
       return
+    if parsed.path == "/api/section/feedback/stats":
+      try:
+        _ensure_song_harness()
+        from song_harness import masked_stem_ranker as MSR  # noqa: E402
+        from song_harness import taste_feedback as TF  # noqa: E402
+        self._json(200, {
+            "ok": True,
+            "stats": TF.get_taste_stats(),
+            "ranker": MSR.get_model_summary(),
+        })
+      except Exception as exc:
+        self._json(500, {"ok": False, "error": str(exc)})
+      return
     if parsed.path == "/api/mint/status":
       job_id = (parse_qs(parsed.query).get("job_id") or [""])[0]
       with JOBS_LOCK:
@@ -1143,6 +1169,7 @@ class MintHandler(BaseHTTPRequestHandler):
         req_compat = str(payload.get("compat", "auto"))
         top_k = max(1, min(6, int(payload.get("top_k", 4) or 4)))
         allow_same_role = bool(payload.get("allow_same_role", False))
+        arc_pos = max(0.0, min(1.0, float(payload.get("arc_pos", 0.5) if payload.get("arc_pos") is not None else 0.5)))
 
         _ensure_song_harness()
         from song_harness import stem_recommender as SR  # noqa: E402
@@ -1157,6 +1184,7 @@ class MintHandler(BaseHTTPRequestHandler):
             compat=compat,
             top_k=top_k,
             allow_same_role=allow_same_role,
+            arc_pos=arc_pos,
         )
         recs = []
         for r in res.get("recommendations", [])[:top_k]:
@@ -1166,17 +1194,76 @@ class MintHandler(BaseHTTPRequestHandler):
               "compat": r["compat"],
               "bars": r["bars"],
               "score": r["score"],
+              "parts": r.get("parts", {}),
               "why": r["why"],
               "stack_eval": r["stack_eval"],
+          })
+        rejected_sample = []
+        for rj in res.get("rejected_sample", [])[:4]:
+          rejected_sample.append({
+              "rel_path": rj["rel_path"],
+              "role": rj["role"],
+              "score": rj["score"],
+              "rejected_reasons": rj.get("rejected_reasons", []),
+              "parts": rj.get("parts", {}),
           })
         self._json(200, {
             "ok": True,
             "compat": compat,
+            "arc_pos": res.get("arc_pos", arc_pos),
             "current_count": len(abs_paths),
             "recommendations": recs,
+            "rejected_count": int(res.get("rejected_count", 0)),
+            "rejected_sample": rejected_sample,
+            "model_meta": res.get("model_meta", {}),
         })
       except Exception as exc:
         print(f"[section/recommend-next] ERROR: {exc}", flush=True)
+        self._json(500, {"ok": False, "error": str(exc)})
+      return
+
+    if parsed.path == "/api/section/feedback":
+      try:
+        n = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(n) if n > 0 else b"{}"
+        payload = json.loads(raw.decode("utf-8"))
+        stems_in = payload.get("stems") or []
+        sec_paths = [str(s.get("rel_path", "")) if isinstance(s, dict) else str(s) for s in stems_in]
+        cand_rel = str(payload.get("candidate_rel_path", "")).strip()
+        if not cand_rel:
+          self._json(400, {"ok": False, "error": "candidate_rel_path required"})
+          return
+        label = 1 if int(payload.get("label", 1)) >= 0 else -1
+        source = str(payload.get("source", "thumbs_up" if label > 0 else "thumbs_down"))
+        arc_pos = max(0.0, min(1.0, float(payload.get("arc_pos", 0.5) if payload.get("arc_pos") is not None else 0.5)))
+        marker_name = str(payload.get("marker_name", ""))
+        compat = str(payload.get("compat", "auto"))
+
+        _ensure_song_harness()
+        from song_harness import taste_feedback as TF  # noqa: E402
+        stats = TF.record_feedback(
+            sec_paths,
+            cand_rel,
+            label,
+            source=source,
+            arc_pos=arc_pos,
+            marker_name=marker_name,
+            compat=compat,
+            catalog_index=_get_catalog_index(),
+        )
+        self._json(200, {"ok": True, "stats": stats})
+      except Exception as exc:
+        print(f"[section/feedback] ERROR: {exc}", flush=True)
+        self._json(500, {"ok": False, "error": str(exc)})
+      return
+
+    if parsed.path == "/api/section/feedback/reset":
+      try:
+        _ensure_song_harness()
+        from song_harness import taste_feedback as TF  # noqa: E402
+        TF.reset_taste()
+        self._json(200, {"ok": True, "stats": TF.get_taste_stats()})
+      except Exception as exc:
         self._json(500, {"ok": False, "error": str(exc)})
       return
 
