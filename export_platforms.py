@@ -55,6 +55,7 @@ def export_mlxfn(
     preset_name: str,
     strength: float = 1.0,
     keep_depth_live: bool = False,
+    quantize_codec: bool = False,
 ) -> Path:
     from magenta_rt.mlx import export as X
 
@@ -84,11 +85,13 @@ def export_mlxfn(
                     L.live_strength(sampler)
 
         def quantize_then_lora(sampler, **kw):
-            orig_quant(sampler, **kw)
+            # Keep SpectroStream codec unquantized by default for cleaner acoustic sheen.
+            target = sampler if quantize_codec else sampler.depthformer
+            orig_quant(target, **kw)
             if spec["mode"] == "live":
                 n = L.live_lora(L.Net(sampler.depthformer))
                 L.live_strength(sampler)
-                print(f"[{preset_name}] attached live LoRA to {n} quantized projections")
+                print(f"[{preset_name}] attached live LoRA to {n} quantized projections (quantize_codec={quantize_codec})")
 
         X.load_weights = load_with_lora
         X.quantize_model = quantize_then_lora
@@ -185,6 +188,11 @@ def main() -> None:
         help="Keep depth-decoder LoRA live (slower on M4, fine on RTX 5090)",
     )
     p.add_argument(
+        "--quantize-codec",
+        action="store_true",
+        help="Also quantize SpectroStream codec (default: keep codec unquantized for better audio quality)",
+    )
+    p.add_argument(
         "--deploy",
         default=None,
         help="Optional rsync target, e.g. m4.local:~/Documents/Magenta/magenta-rt-v3/models",
@@ -196,7 +204,9 @@ def main() -> None:
         if target == "adapters":
             dest = export_bundle(a.run, a.out_dir, a.name)
         else:
-            dest = export_mlxfn(a.run, a.out_dir, out_name, target, a.strength, a.keep_depth_live)
+            dest = export_mlxfn(
+                a.run, a.out_dir, out_name, target, a.strength, a.keep_depth_live, a.quantize_codec
+            )
         print(f"Exported {target} -> {dest}")
         if a.deploy:
             deploy_ssh(dest, a.deploy)

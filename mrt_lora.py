@@ -25,7 +25,7 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-from mlx.utils import tree_flatten, tree_unflatten
+from mlx.utils import tree_flatten, tree_map, tree_unflatten
 
 SR, FRAME = 48_000, 1920  # 25 Hz frames
 CLIP = 250           # MusicCoCa clip: 10 s = 250 frames
@@ -134,8 +134,26 @@ def active(act, a, b):
   return float(np.mean(np.sqrt((x ** 2).mean(1)) > 0.01)) if len(x) else 0.0
 
 
-def load_data(folder, val_songs):
-  """(train, val) lists of examples; the alphabetically last `val_songs` songs are held out."""
+def album_key(song: str) -> str:
+  """Extract album group key from a song id (everything before '__', or whole stem)."""
+  return song.split('__', 1)[0] if '__' in song else song
+
+
+def split_examples(ex, val_count, val_by_album=False):
+  """Split loaded examples into (train, val) by song or by whole album."""
+  if val_by_album:
+    albums = sorted({album_key(e['song']) for e in ex})
+    val_albums = set(albums[max(0, len(albums) - val_count):])
+    return (
+        [e for e in ex if album_key(e['song']) not in val_albums],
+        [e for e in ex if album_key(e['song']) in val_albums],
+    )
+  songs = sorted({e['song'] for e in ex})
+  val = set(songs[max(0, len(songs) - val_count):])
+  return [e for e in ex if e['song'] not in val], [e for e in ex if e['song'] in val]
+
+
+def load_data(folder, val_songs=2, val_by_album=False):
   ex = []
   for f in sorted(Path(folder).glob('*.npz')):
     z = np.load(f)
@@ -144,9 +162,7 @@ def load_data(folder, val_songs):
                    tgt=z['tgt'].astype(np.int32), inp=z['inp'].astype(np.int32),
                    sty=z['sty'].astype(np.int32),
                    clips=[c for c in range(len(z['sty'])) if active(act, c * CLIP, (c + 1) * CLIP) >= MIN_ACTIVE]))
-  songs = sorted({e['song'] for e in ex})
-  val = set(songs[len(songs) - val_songs:])
-  return [e for e in ex if e['song'] not in val], [e for e in ex if e['song'] in val]
+  return split_examples(ex, val_songs, val_by_album=val_by_album)
 
 
 def make_batch(examples, B, T, rng, offset=IO_OFFSET, dropout=True):
@@ -491,10 +507,13 @@ def evaluate(net, batches, alpha):
   tot, lvl0 = {}, []
   for cond, tgt, roles in batches:
     l = nll(forward(net, cond, tgt, training=False, dad_alpha=alpha), tgt).mean(axis=1)  # (B,12)
-    l = np.array(l)
-    lvl0 += list(l[:, 0])
-    for r, v in zip(roles, l.mean(-1)):
+    mx.eval(l)
+    l_np = np.array(l)
+    del l
+    lvl0 += list(l_np[:, 0])
+    for r, v in zip(roles, l_np.mean(-1)):
       tot.setdefault(ROLE_NAMES[int(r)], []).append(float(v))
+  mx.clear_cache()
   out = {r: round(float(np.mean(v)), 4) for r, v in sorted(tot.items())}
   out['all'] = round(float(np.mean([x for v in tot.values() for x in v])), 4)
   out['level0'] = round(float(np.mean(lvl0)), 4)
@@ -515,7 +534,9 @@ def val_batches(val, n, B, T, offset=IO_OFFSET):
 
 def train(a):
   import mlx.optimizers as optim
-  train_ex, val_ex = load_data(a.data, a.val_songs)
+  if hasattr(mx, 'set_cache_limit'):
+    mx.set_cache_limit(2 * 1024**3)
+  train_ex, val_ex = load_data(a.data, a.val_songs, val_by_album=getattr(a, 'val_by_album', False))
   print(f'train: {len(train_ex)} streams, {sum(len(e["tgt"]) for e in train_ex)/25/3600:.2f} h | '
         f'val: {len(val_ex)} streams ({", ".join(sorted({e["song"][:24] for e in val_ex}))})', flush=True)
   net = load_net()
@@ -525,6 +546,12 @@ def train(a):
       print(f'offset {off:2d}: base val NLL {evaluate(net, val_batches(val_ex, a.val_batches, a.B, a.T, off), a.dad_alpha)}', flush=True)
     return
   add_lora(net, a.rank, a.alpha / a.rank)
+  if getattr(a, 'init_adapters', ''):
+    init_p = Path(a.init_adapters)
+    init_w = {k: v for k, v in mx.load(str(init_p)).items()}
+    net.update(tree_unflatten(list(init_w.items())))
+    mx.eval(net.trainable_parameters())
+    print(f'Warm-started LoRA adapters from {init_p} ({len(init_w)} tensors)', flush=True)
   params = lora_params(net)
   print(f'LoRA rank {a.rank}: {sum(v.size for v in params.values())/1e6:.1f} M trainable params '
         f'on {len(lora_targets(net))} projections', flush=True)
@@ -540,6 +567,7 @@ def train(a):
     return nll(forward(net, cond, tgt, training=True), tgt).mean()  # trace copies of frozen weights
 
   step_fn = nn.value_and_grad(net, loss_fn)
+  acc = max(1, int(getattr(a, 'grad_accum', 1)))
   rng = np.random.default_rng(a.seed)
   mx.random.seed(a.seed)
   log, ema, t0 = [], None, time.time()
@@ -551,22 +579,44 @@ def train(a):
       mx.save_safetensors(str(out / 'adapters.safetensors'), lora_params(net))
       (out / 'config.json').write_text(json.dumps(
           dict(base='mrt3_base', rank=a.rank, alpha=a.alpha, io_offset=IO_OFFSET, data=str(a.data),
-               steps=step, B=a.B, T=a.T, lr=a.lr, log=log), indent=1))
+               init_adapters=str(getattr(a, 'init_adapters', '') or ''),
+               steps=step, B=a.B, grad_accum=acc, T=a.T, lr=a.lr, log=log), indent=1))
       mx.clear_cache()
     if step == a.steps:
       break
-    cond, tgt = make_batch(train_ex, a.B, a.T, rng)
-    loss, grads = step_fn(cond, tgt)
-    grads, _ = optim.clip_grad_norm(grads, 1.0)
-    opt.update(net, grads)
-    mx.eval(net.trainable_parameters(), opt.state, loss)
-    if not math.isfinite(float(loss)):  # stop before the next save overwrites good adapters
-      sys.exit(f'loss is {float(loss)} at step {step}; last good adapters in {out}')
-    ema = float(loss) if ema is None else 0.98 * ema + 0.02 * float(loss)
+    if acc == 1:
+      cond, tgt = make_batch(train_ex, a.B, a.T, rng)
+      loss, grads = step_fn(cond, tgt)
+      grads, _ = optim.clip_grad_norm(grads, 1.0)
+      opt.update(net, grads)
+      mx.eval(net.trainable_parameters(), opt.state, loss)
+      loss_val = float(loss)
+      del cond, tgt, grads, loss
+      mx.clear_cache()
+    else:
+      acc_grads = None
+      loss_val = 0.0
+      for _ in range(acc):
+        cond, tgt = make_batch(train_ex, a.B, a.T, rng)
+        l_i, g_i = step_fn(cond, tgt)
+        acc_grads = g_i if acc_grads is None else tree_map(lambda x, y: x + y, acc_grads, g_i)
+        mx.eval(acc_grads, l_i)
+        loss_val += float(l_i) / acc
+        del cond, tgt, l_i, g_i
+        mx.clear_cache()
+      acc_grads = tree_map(lambda x: x / acc, acc_grads)
+      acc_grads, _ = optim.clip_grad_norm(acc_grads, 1.0)
+      opt.update(net, acc_grads)
+      mx.eval(net.trainable_parameters(), opt.state)
+      del acc_grads
+      mx.clear_cache()
+    if not math.isfinite(loss_val):  # stop before the next save overwrites good adapters
+      sys.exit(f'loss is {loss_val} at step {step}; last good adapters in {out}')
+    ema = loss_val if ema is None else 0.98 * ema + 0.02 * loss_val
     if step % 10 == 0:
       dt = time.time() - t0
-      print(f'  {step:5d} loss {float(loss):.4f} ema {ema:.4f} lr {float(sched(step)):.1e} '
-            f'{(step + 1) * a.B * a.T / dt:.0f} frames/s peak {mx.get_peak_memory()/1e9:.1f} GB',
+      print(f'  {step:5d} loss {loss_val:.4f} ema {ema:.4f} lr {float(sched(step)):.1e} '
+            f'{(step + 1) * a.B * acc * a.T / dt:.0f} frames/s peak {mx.get_peak_memory()/1e9:.1f} GB',
             flush=True)
   print(f'adapters -> {out / "adapters.safetensors"}')
 
@@ -730,16 +780,20 @@ def main():
   s.add_argument('out', help='run folder (adapters.safetensors, config.json)')
   s.add_argument('--steps', type=int, default=1000)
   s.add_argument('--B', type=int, default=2, help='crops per step')
+  s.add_argument('--grad-accum', type=int, default=1, help='micro-batches accumulated per optimizer step')
   s.add_argument('--T', type=int, default=400, help='frames per crop (25 per second)')
   s.add_argument('--rank', type=int, default=16)
   s.add_argument('--alpha', type=float, default=32.0, help='LoRA scale = alpha / rank')
   s.add_argument('--lr', type=float, default=1e-4)
   s.add_argument('--warmup', type=int, default=50)
   s.add_argument('--val-songs', type=int, default=2)
+  s.add_argument('--val-by-album', action='store_true',
+                 help='hold out the last --val-songs entire albums (prevents room-reverb leakage)')
   s.add_argument('--val-batches', type=int, default=12)
   s.add_argument('--eval-every', type=int, default=100)
   s.add_argument('--dad-alpha', type=float, default=1.0, help='eval temporal dropout alpha (hello_a2a default: 1.0)')
   s.add_argument('--seed', type=int, default=0)
+  s.add_argument('--init-adapters', default='', help='optional adapters.safetensors to warm-start LoRA weights from')
   s.add_argument('--sweep', action='store_true', help='only measure base NLL vs input offset')
   s.set_defaults(fn=train)
   s = sub.add_parser('export', help='export a realtime .mlxfn with live LoRA strength')
